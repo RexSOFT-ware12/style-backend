@@ -7,6 +7,7 @@ const { getEntitlement } = require("../lib/entitlement");
 const { getApiEntitlement } = require("../lib/apiEntitlement");
 const { generateApiKey, hashApiKey } = require("../lib/apiKeyCrypto");
 const { API_TIERS, isSelfServeTier, getTierConfig } = require("../lib/apiTiers");
+const { getApiSaleSettings, activeSaleFor, discountedMinor, displayPrices, SELF_SERVE } = require("../lib/apiSale");
 const { reportOverageUnit } = require("../lib/paystackOverages");
 const { rollPeriodSet, isOverAllowance, addMonthsUTC } = require("../lib/apiCredits");
 const {
@@ -17,6 +18,7 @@ const {
 } = require("../lib/notify");
 const { encrypt, decrypt } = require("../lib/secretsStore");
 const {
+  createSubscription,
   disableSubscription,
   getConfiguredAmountMinor,
   getCurrency,
@@ -280,8 +282,109 @@ async function markSubscriptionPastDue(data) {
   }
 }
 
+// First payment of a sale checkout: discounted, no plan attached. Grants a
+// month of access, then schedules the normal plan to start when it ends.
+async function applyApiSaleFirstPayment(data, meta) {
+  const tier = meta.apiTier;
+  if (!isSelfServeTier(tier)) return;
+  const tierConfig = getTierConfig(tier);
+  const saleAmount = Number(meta.saleAmountMinor);
+  const fullAmount = getAmountMinor(tier);
+  if (
+    !(saleAmount > 0 && saleAmount < fullAmount) ||
+    Number(data.amount) !== saleAmount ||
+    String(data.currency).toUpperCase() !== getCurrency()
+  ) {
+    console.error("Paystack API sale payment did not match the expected discounted amount.", {
+      reference: data.reference,
+      amount: data.amount,
+      expected: saleAmount,
+    });
+    return;
+  }
+
+  const user = /^[a-f\d]{24}$/i.test(String(meta.userId || "")) ? await User.findById(meta.userId) : null;
+  const email = getCustomerEmail(data);
+  if (!user || !email || user.email.toLowerCase() !== email) {
+    console.error("Paystack API sale payment does not belong to a known user.", { reference: data.reference });
+    return;
+  }
+  // Webhooks can be delivered more than once.
+  if (await ApiSubscription.exists({ userId: user._id, paystackSaleReference: data.reference })) return;
+
+  const now = asDate(data.paid_at || data.created_at) || new Date();
+  const periodEnd = addMonthsUTC(now, 1);
+  const authorizationCode = data.authorization?.authorization_code;
+  const customerCode = data.customer?.customer_code;
+  await ApiSubscription.findOneAndUpdate(
+    { userId: user._id },
+    {
+      $set: {
+        tier,
+        source: "paystack",
+        status: "active",
+        cancelAtPeriodEnd: false,
+        paystackCustomerCode: customerCode,
+        paystackSaleReference: data.reference,
+        // Renewals are billed at the normal plan price.
+        billingAmountMinor: fullAmount,
+        billingCurrency: getCurrency(),
+        ...(authorizationCode ? { paystackAuthorizationCode: encrypt(authorizationCode) } : {}),
+        currentPeriodStart: now,
+        currentPeriodEnd: periodEnd,
+        quota: tierConfig.quota,
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  );
+
+  const planCode = process.env[tierConfig.planCodeEnvVar];
+  try {
+    if (!customerCode || !authorizationCode || !planCode) throw new Error("missing customer, card or plan code");
+    const sub = await createSubscription({
+      customer: customerCode,
+      plan: planCode,
+      authorization: authorizationCode,
+      startDate: periodEnd,
+    });
+    const set = {};
+    if (sub?.subscription_code) set.paystackSubscriptionCode = sub.subscription_code;
+    if (sub?.email_token) set.paystackEmailToken = encrypt(sub.email_token);
+    if (Object.keys(set).length) await ApiSubscription.updateOne({ userId: user._id }, { $set: set });
+  } catch (err) {
+    // The customer has paid and has their month; only auto-renewal is missing.
+    console.error("API sale: paid first month but could NOT schedule the renewal subscription. Follow up manually.", {
+      userId: String(user._id),
+      reference: data.reference,
+      error: err.message,
+    });
+  }
+
+  notifySubscriptionActive(user, {
+    planName: tierConfig.label,
+    amountCents: data.amount,
+    currency: data.currency,
+    interval: "month",
+    renewsOn: periodEnd,
+    trialing: false,
+  });
+  await notifyPaymentInvoice(user, {
+    invoiceNumber: data.reference,
+    reference: data.reference,
+    paidAmountMinor: data.amount,
+    currency: data.currency,
+    paidAt: now,
+    planName: tierConfig.label,
+  });
+}
+
 async function applySuccessfulCharge(data) {
   if (data.status !== "success") return;
+  const saleMeta = data.metadata && typeof data.metadata === "object" ? data.metadata : null;
+  if (saleMeta?.product === "api" && saleMeta.saleFirstMonth) {
+    await applyApiSaleFirstPayment(data, saleMeta);
+    return;
+  }
   const planCode = getPlanCode(data);
   const tier = findApiTierByPlanCode(planCode);
   const apiSub = await findApiSubscription(data, tier);
@@ -547,6 +650,27 @@ router.get("/api-status", requireAuth, async (req, res, next) => {
   }
 });
 
+// Public: list prices plus any live first-month sale, for the /developers page.
+router.get("/api-plans", async (_req, res, next) => {
+  try {
+    const settings = await getApiSaleSettings();
+    res.set("Cache-Control", "public, max-age=60");
+    res.json({
+      plans: SELF_SERVE.map((id) => {
+        const cfg = getTierConfig(id);
+        const sale = activeSaleFor(settings, id);
+        return {
+          id,
+          monthlyPriceUsd: cfg.monthlyPriceUsd,
+          sale: sale ? { ...sale, ...displayPrices(cfg.monthlyPriceUsd, sale.percent) } : null,
+        };
+      }),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post("/api-checkout", requireAuth, async (req, res, next) => {
   try {
     const { tier } = req.body || {};
@@ -586,6 +710,31 @@ router.post("/api-checkout", requireAuth, async (req, res, next) => {
 
     const amount = getAmountMinor(tier);
     await getPlan(planCode, amount);
+
+    // Sale: Paystack ignores a custom amount on plan checkouts, so the first
+    // month is a plain card payment at the discounted price. The webhook then
+    // schedules the real plan subscription to start one month later.
+    const sale = activeSaleFor(await getApiSaleSettings(), tier);
+    if (sale) {
+      const saleAmount = discountedMinor(amount, sale.percent);
+      const transaction = await initializeTransaction({
+        email: user.email,
+        amount: saleAmount,
+        channels: ["card"], // the saved card is what renews the plan, so no one-off channels
+        callbackUrl: `${WORKSPACE_URL}?billing=success`,
+        metadata: {
+          userId: user.id,
+          product: "api",
+          apiTier: tier,
+          saleFirstMonth: true,
+          saleAmountMinor: saleAmount,
+          fullAmountMinor: amount,
+          salePercent: sale.percent,
+        },
+      });
+      return res.json({ authorization_url: transaction.authorization_url, reference: transaction.reference, sale: true });
+    }
+
     const transaction = await initializeTransaction({
       email: user.email,
       amount,

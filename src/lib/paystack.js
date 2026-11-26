@@ -118,7 +118,7 @@ async function getPlan(planCode, expectedAmount) {
 // can route its webhook events back to this app. Paystack has ONE webhook per account.
 const APPLICATION = "style";
 
-function initializeTransaction({ email, amount, planCode, callbackUrl, metadata }) {
+function initializeTransaction({ email, amount, planCode, callbackUrl, metadata, channels }) {
   return request("/transaction/initialize", {
     method: "POST",
     body: {
@@ -126,6 +126,7 @@ function initializeTransaction({ email, amount, planCode, callbackUrl, metadata 
       amount: String(amount),
       currency: getCurrency(),
       ...(planCode ? { plan: planCode } : {}),
+      ...(channels ? { channels } : {}),
       callback_url: callbackUrl,
       // Let Paystack show every payment channel enabled and eligible for this account.
       metadata: { application: APPLICATION, ...metadata },
@@ -147,6 +148,20 @@ function chargeAuthorization({ email, authorizationCode, amount, reference, meta
       currency: getCurrency(),
       reference,
       metadata: { application: APPLICATION, ...metadata },
+    },
+  });
+}
+
+// Starts a plan subscription for a customer who already paid once, with the
+// first plan debit on `startDate` (used after a discounted first month).
+function createSubscription({ customer, plan, authorization, startDate }) {
+  return request("/subscription", {
+    method: "POST",
+    body: {
+      customer,
+      plan,
+      authorization,
+      start_date: new Date(startDate).toISOString(),
     },
   });
 }
@@ -173,6 +188,7 @@ function overageReference(idempotencyKey) {
 
 module.exports = {
   chargeAuthorization,
+  createSubscription,
   convertUsdToPaystackMinor,
   disableSubscription,
   getConfiguredAmountMinor,

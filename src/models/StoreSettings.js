@@ -16,6 +16,15 @@ const settingsSchema = new Schema(
         { minItems: 5, percent: 20 },
       ],
     },
+    // Discount on the FIRST month of a self-serve API plan (Paystack then
+    // renews at the normal plan price). Controlled from the admin dashboard.
+    apiSale: {
+      active: { type: Boolean, default: false },
+      percent: { type: Number, default: 30, min: 1, max: 90 },
+      tiers: { type: [String], default: ["growth"] },
+      label: { type: String, default: "Black Friday sale", trim: true, maxlength: 40 },
+      endsAt: { type: Date, default: null },
+    },
     // Seasonal storefront theme. "auto" follows the calendar; the others are
     // switched on by hand from the admin dashboard.
     season: {

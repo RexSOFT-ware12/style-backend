@@ -83,6 +83,32 @@ router.delete("/coupons/:id", async (req, res, next) => {
 });
 
 // ---- Volume discount tiers ---------------------------------------------------
+router.get("/api-sale", async (_req, res, next) => {
+  try { res.json({ settings: await require("../lib/apiSale").getApiSaleSettings() }); } catch (e) { next(e); }
+});
+
+router.put("/api-sale", async (req, res, next) => {
+  try {
+    const { getApiSaleSettings, SELF_SERVE } = require("../lib/apiSale");
+    const b = req.body || {};
+    const percent = Number(b.percent);
+    if (!(percent >= 1 && percent <= 90)) return res.status(400).json({ error: "Percent must be between 1 and 90" });
+    const tiers = (Array.isArray(b.tiers) ? b.tiers : []).filter((t) => SELF_SERVE.includes(t));
+    if (b.active && !tiers.length) return res.status(400).json({ error: "Choose at least one plan" });
+    const endsAt = b.endsAt ? new Date(b.endsAt) : null;
+    if (endsAt && Number.isNaN(endsAt.getTime())) return res.status(400).json({ error: "Invalid end date" });
+    const apiSale = {
+      active: Boolean(b.active),
+      percent,
+      tiers,
+      label: String(b.label || "Black Friday sale").trim().slice(0, 40) || "Black Friday sale",
+      endsAt,
+    };
+    await StoreSettings.updateOne({ key: "store" }, { $set: { apiSale } }, { upsert: true });
+    res.json({ settings: await getApiSaleSettings() });
+  } catch (e) { next(e); }
+});
+
 router.get("/season", async (_req, res, next) => {
   try {
     const { getSeasonSettings, resolveSeason } = require("../lib/season");

@@ -21,6 +21,8 @@ const apiSubscriptionSchema = new Schema(
     paystackEmailToken: { type: Schema.Types.Mixed, required: false, select: false },
     paystackAuthorizationCode: { type: Schema.Types.Mixed, required: false, select: false },
     cancelAtPeriodEnd: { type: Boolean, default: false },
+    // Reference of the discounted first-month payment (makes the webhook idempotent).
+    paystackSaleReference: { type: String, required: false },
     billingAmountMinor: { type: Number, required: false },
     billingCurrency: { type: String, enum: ["GHS", "USD"], required: false },
 
