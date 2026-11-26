@@ -83,6 +83,37 @@ router.delete("/coupons/:id", async (req, res, next) => {
 });
 
 // ---- Volume discount tiers ---------------------------------------------------
+router.get("/season", async (_req, res, next) => {
+  try {
+    const { getSeasonSettings, resolveSeason } = require("../lib/season");
+    const settings = await getSeasonSettings();
+    res.json({ settings, live: resolveSeason(settings) });
+  } catch (e) { next(e); }
+});
+
+router.put("/season", async (req, res, next) => {
+  try {
+    const { getSeasonSettings, resolveSeason } = require("../lib/season");
+    const b = req.body || {};
+    if (!["auto", "off", "blackfriday", "christmas", "holiday"].includes(b.mode)) {
+      return res.status(400).json({ error: "mode must be auto, off, blackfriday, christmas or holiday" });
+    }
+    const endsAt = b.endsAt ? new Date(b.endsAt) : null;
+    if (endsAt && Number.isNaN(endsAt.getTime())) return res.status(400).json({ error: "Invalid end date" });
+    const season = {
+      mode: b.mode,
+      holidayName: String(b.holidayName || "").trim().slice(0, 60),
+      message: String(b.message || "").trim().slice(0, 160),
+      code: String(b.code || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 40),
+      snow: b.snow !== false,
+      endsAt,
+    };
+    await StoreSettings.updateOne({ key: "store" }, { $set: { season } }, { upsert: true });
+    const settings = await getSeasonSettings();
+    res.json({ settings, live: resolveSeason(settings) });
+  } catch (e) { next(e); }
+});
+
 router.get("/volume-tiers", async (_req, res, next) => {
   try { res.json({ tiers: await require("../lib/pricing").getVolumeTiers() }); } catch (e) { next(e); }
 });

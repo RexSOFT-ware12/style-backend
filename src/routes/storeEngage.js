@@ -55,6 +55,14 @@ router.post("/fabric-requests", limit(5, "Too many requests — please wait a mi
 });
 
 // ---- Testimonials ---------------------------------------------------------
+router.get("/season", async (_req, res, next) => {
+  try {
+    const { getSeasonSettings, resolveSeason } = require("../lib/season");
+    res.set("Cache-Control", "public, max-age=60");
+    res.json(resolveSeason(await getSeasonSettings()));
+  } catch (e) { next(e); }
+});
+
 router.get("/testimonials", async (_req, res, next) => {
   try {
     const rows = await Testimonial.find({ status: "approved" }).sort({ createdAt: -1 }).limit(12);
