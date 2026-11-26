@@ -25,6 +25,14 @@ const settingsSchema = new Schema(
       label: { type: String, default: "Black Friday sale", trim: true, maxlength: 40 },
       endsAt: { type: Date, default: null },
     },
+    // Banner and signature attached to emails sent from Admin → Send Email.
+    emailBranding: {
+      bannerUrl: { type: String, default: "", maxlength: 500 },
+      bannerLink: { type: String, default: "", maxlength: 500 },
+      bannerAlt: { type: String, default: "", maxlength: 120 },
+      signature: { type: String, default: "", maxlength: 1000 },
+      signatureImageUrl: { type: String, default: "", maxlength: 500 },
+    },
     // Seasonal storefront theme. "auto" follows the calendar; the others are
     // switched on by hand from the admin dashboard.
     season: {

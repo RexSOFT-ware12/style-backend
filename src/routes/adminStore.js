@@ -262,9 +262,39 @@ function paragraphs(text) {
     .join("");
 }
 
-function renderEmail(subject, body, unsubToken) {
-  const html = wrap(subject, paragraphs(body), unsubToken);
-  const text = unsubToken ? `${body}\n\n--\nUnsubscribe: ${unsubscribeUrl(unsubToken)}` : body;
+const httpsUrl = (v) => {
+  const u = String(v || "").trim();
+  return /^https:\/\/[^\s"'<>]+$/i.test(u) && u.length <= 500 ? u : "";
+};
+
+async function getBranding() {
+  const doc = await StoreSettings.findOne({ key: "store" }).lean();
+  return { bannerUrl: "", bannerLink: "", bannerAlt: "", signature: "", signatureImageUrl: "", ...(doc?.emailBranding || {}) };
+}
+
+// Banner on top, message, signature, then (for subscriber lists) an unsubscribe line.
+function renderEmail(subject, body, unsubToken, branding = {}, { banner = false, signature = false } = {}) {
+  const showBanner = banner && branding.bannerUrl;
+  const sigText = signature ? String(branding.signature || "").trim() : "";
+  const sigImg = signature ? branding.signatureImageUrl : "";
+
+  const bannerHtml = showBanner
+    ? (() => {
+        const img = `<img src="${esc(branding.bannerUrl)}" alt="${esc(branding.bannerAlt || "")}" width="560" style="display:block;width:100%;max-width:560px;height:auto;border:0;border-radius:10px">`;
+        return `<div style="margin:0 0 20px">${branding.bannerLink ? `<a href="${esc(branding.bannerLink)}">${img}</a>` : img}</div>`;
+      })()
+    : "";
+  const sigHtml = sigText || sigImg
+    ? `<div style="margin-top:24px;padding-top:14px;border-top:1px solid #e5e7eb;font-size:14px;color:#374151">${
+        sigImg ? `<img src="${esc(sigImg)}" alt="" style="display:block;max-width:180px;height:auto;margin:0 0 8px;border:0">` : ""
+      }${sigText ? esc(sigText).replace(/\n/g, "<br>") : ""}</div>`
+    : "";
+  const unsubHtml = unsubToken
+    ? `<p style="margin-top:28px;font-size:12px;color:#6b7280">You're receiving this because you signed up at FabricNow. <a href="${unsubscribeUrl(unsubToken)}">Unsubscribe</a></p>`
+    : "";
+
+  const html = `<div style="font-family:system-ui,Arial,sans-serif;max-width:560px;margin:auto;color:#1f2937">${bannerHtml}${paragraphs(body)}${sigHtml}${unsubHtml}</div>`;
+  const text = [body, sigText && `-- \n${sigText}`, unsubToken && `Unsubscribe: ${unsubscribeUrl(unsubToken)}`].filter(Boolean).join("\n\n");
   return { html, text };
 }
 
@@ -282,18 +312,64 @@ router.get("/email/status", async (_req, res, next) => {
   } catch (e) { next(e); }
 });
 
-// Checks the saved login against the mail server and sends a real test message.
+// Branding (banner + signature) ----------------------------------------------
+router.get("/email/branding", async (_req, res, next) => {
+  try { res.json({ branding: await getBranding() }); } catch (e) { next(e); }
+});
+
+router.put("/email/branding", async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const emailBranding = {
+      bannerUrl: httpsUrl(b.bannerUrl),
+      bannerLink: httpsUrl(b.bannerLink),
+      bannerAlt: String(b.bannerAlt || "").trim().slice(0, 120),
+      signature: String(b.signature || "").trim().slice(0, 1000),
+      signatureImageUrl: httpsUrl(b.signatureImageUrl),
+    };
+    if (b.bannerLink && !emailBranding.bannerLink) return res.status(400).json({ error: "The banner link must start with https://" });
+    await StoreSettings.updateOne({ key: "store" }, { $set: { emailBranding } }, { upsert: true });
+    res.json({ branding: await getBranding() });
+  } catch (e) { next(e); }
+});
+
+// Hosts a banner / signature image so email clients can load it.
+const os = require("os");
+const fs = require("fs");
+const multer = require("multer");
+const { uploadImage } = require("../lib/cloudinary");
+const emailImageUpload = multer({
+  dest: os.tmpdir(),
+  limits: { fileSize: 3 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, cb) => cb(null, /^image\/(png|jpe?g|gif|webp)$/i.test(file.mimetype)),
+});
+router.post("/email/upload-image", emailImageUpload.single("image"), async (req, res, next) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: "Choose a PNG, JPG, GIF or WebP image under 3 MB." });
+    try {
+      const asset = await uploadImage(req.file.path);
+      res.json({ url: asset.secureUrl });
+    } finally {
+      fs.promises.unlink(req.file.path).catch(() => {});
+    }
+  } catch (e) {
+    if (e.status === 503) return res.status(503).json({ error: e.message });
+    next(e);
+  }
+});
+
+// Checks the saved login against the mail server and sends a real test message
+// (using the subject/message/banner/signature currently on screen, if any).
 router.post("/email/test", async (req, res, next) => {
   try {
-    const to = String(req.body?.to || "").trim().toLowerCase();
+    const b = req.body || {};
+    const to = String(b.to || "").trim().toLowerCase();
     if (!EMAIL_RE.test(to)) return res.status(400).json({ error: "Enter a valid email address to send the test to." });
     await verifySmtp();
-    await sendSmtp({
-      to,
-      subject: "FabricNow test email",
-      text: "This is a test from your FabricNow admin. If you can read this, email sending works.",
-      html: wrap("Test email", "<p>This is a test from your FabricNow admin. If you can read this, email sending works.</p>"),
-    });
+    const subject = String(b.subject || "").replace(/[\r\n]/g, " ").trim().slice(0, 200) || "FabricNow test email";
+    const body = String(b.body || "").trim().slice(0, 20000) || "This is a test from your FabricNow admin. If you can read this, email sending works.";
+    const { html, text } = renderEmail(subject, body, null, await getBranding(), { banner: b.includeBanner !== false, signature: b.includeSignature !== false });
+    await sendSmtp({ to, subject, html, text });
     res.json({ ok: true });
   } catch (e) {
     if (e.friendly) return res.status(400).json({ error: e.message });
@@ -330,6 +406,8 @@ router.post("/email/send", async (req, res, next) => {
     // Fail fast on a bad login rather than starting a send that cannot work.
     await verifySmtp();
 
+    const branding = await getBranding();
+    const opts = { banner: b.includeBanner !== false, signature: b.includeSignature !== false };
     const campaign = await EmailCampaign.create({ subject, audience, total: recipients.length, sentBy: req.user.sub });
     res.status(202).json({ queued: recipients.length, id: campaign.id });
 
@@ -338,7 +416,7 @@ router.post("/email/send", async (req, res, next) => {
       let sent = 0, failed = 0, lastError = "", authFails = 0;
       for (const r of recipients) {
         try {
-          const { html, text } = renderEmail(subject, body, r.unsubscribeToken);
+          const { html, text } = renderEmail(subject, body, r.unsubscribeToken, branding, opts);
           await sendSmtp({
             to: r.email,
             subject,
