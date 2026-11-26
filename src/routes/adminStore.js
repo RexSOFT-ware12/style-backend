@@ -255,10 +255,39 @@ const EMAIL_RE = /^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/;
 const MAX_CUSTOM = 100;
 const MAX_AUDIENCE = 2000;
 
+// Makes links clickable in admin-written text. Input is HTML-escaped FIRST,
+// then only these patterns are turned into anchors, so nothing else can inject
+// markup. Supported: [label](https://url), [label](mailto:a@b.c), bare
+// https:// and www. addresses, and bare email addresses.
+const LINK_RE = /\[([^\]\n]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)|(https?:\/\/[^\s<]+)|(\bwww\.[^\s<]+)|(\b[\w.+-]+@[\w-]+\.[\w.-]*\w)/g;
+const LINK_STYLE = "color:#d97706;text-decoration:underline";
+
+function linkify(escaped) {
+  return escaped.replace(LINK_RE, (m, label, mdUrl, bareUrl, www, mail) => {
+    if (mdUrl) return `<a href="${mdUrl}" style="${LINK_STYLE}">${label}</a>`;
+    if (mail) return `<a href="mailto:${mail}" style="${LINK_STYLE}">${mail}</a>`;
+    // Peel trailing punctuation / escaped quotes off a bare address.
+    let url = bareUrl || www;
+    let tail = "";
+    for (;;) {
+      const t = url.match(/(&quot;|&#39;|&gt;|&lt;|[.,;:!?)\]'"])$/);
+      if (!t) break;
+      tail = t[1] + tail;
+      url = url.slice(0, -t[1].length);
+    }
+    if (!url) return m;
+    const href = www ? `https://${url}` : url;
+    return `<a href="${href}" style="${LINK_STYLE}">${url}</a>${tail}`;
+  });
+}
+
+// Plain-text version: "[label](url)" becomes "label (url)".
+const plainLinks = (t) => String(t).replace(/\[([^\]\n]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/g, "$1 ($2)");
+
 function paragraphs(text) {
   return String(text)
     .split(/\n{2,}/)
-    .map((p) => `<p style="margin:0 0 14px;line-height:1.55">${esc(p).replace(/\n/g, "<br>")}</p>`)
+    .map((p) => `<p style="margin:0 0 14px;line-height:1.55">${linkify(esc(p)).replace(/\n/g, "<br>")}</p>`)
     .join("");
 }
 
@@ -287,14 +316,14 @@ function renderEmail(subject, body, unsubToken, branding = {}, { banner = false,
   const sigHtml = sigText || sigImg
     ? `<div style="margin-top:24px;padding-top:14px;border-top:1px solid #e5e7eb;font-size:14px;color:#374151">${
         sigImg ? `<img src="${esc(sigImg)}" alt="" style="display:block;max-width:180px;height:auto;margin:0 0 8px;border:0">` : ""
-      }${sigText ? esc(sigText).replace(/\n/g, "<br>") : ""}</div>`
+      }${sigText ? linkify(esc(sigText)).replace(/\n/g, "<br>") : ""}</div>`
     : "";
   const unsubHtml = unsubToken
     ? `<p style="margin-top:28px;font-size:12px;color:#6b7280">You're receiving this because you signed up at FabricNow. <a href="${unsubscribeUrl(unsubToken)}">Unsubscribe</a></p>`
     : "";
 
   const html = `<div style="font-family:system-ui,Arial,sans-serif;max-width:560px;margin:auto;color:#1f2937">${bannerHtml}${paragraphs(body)}${sigHtml}${unsubHtml}</div>`;
-  const text = [body, sigText && `-- \n${sigText}`, unsubToken && `Unsubscribe: ${unsubscribeUrl(unsubToken)}`].filter(Boolean).join("\n\n");
+  const text = [plainLinks(body), sigText && `-- \n${plainLinks(sigText)}`, unsubToken && `Unsubscribe: ${unsubscribeUrl(unsubToken)}`].filter(Boolean).join("\n\n");
   return { html, text };
 }
 
