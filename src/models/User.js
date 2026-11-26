@@ -54,6 +54,10 @@ const userSchema = new Schema(
     // Legacy USD-only field retained for existing API clients and records.
     premiumUnitAmountCents: { type: Number, required: false },
 
+    // Referral program: share your code; friends get a welcome coupon, you get one after their first purchase.
+    referralCode: { type: String, unique: true, sparse: true, uppercase: true },
+    referredBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+
     // --- Admin dashboard controls ------------------------------------
     // "admin" users can open the admin pages (users, API keys, manual API
     // subscriptions). Emails listed in the ADMIN_EMAILS env var are also

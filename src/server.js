@@ -28,6 +28,10 @@ const tailorToolsRouter = require("./routes/tailorTools");
 const patternLibraryRouter = require("./routes/patternLibrary");
 const bodyMeasurementsRouter = require("./routes/bodyMeasurements");
 const contactRouter = require("./routes/contact");
+const pricingRouter = require("./routes/pricing");
+const storeEngageRouter = require("./routes/storeEngage");
+const adminStoreRouter = require("./routes/adminStore");
+const { requireAuth, requireAdmin } = require("./middleware/auth");
 const { verifyWebhookSignature } = require("./lib/paystack");
 const { handleFabricPayEvent } = require("./routes/fabricPayEvents");
 
@@ -168,6 +172,9 @@ app.use("/api/inspiration-library", inspirationLibraryRouter);
 app.use("/api/tailor-tools", tailorToolsRouter);
 app.use("/api/pattern-library", patternLibraryRouter);
 app.use("/api/body-measurements", bodyMeasurementsRouter);
+app.use("/api/pricing", pricingRouter);
+app.use("/api", storeEngageRouter);
+app.use("/api/admin/store", requireAuth, requireAdmin, adminStoreRouter);
 app.use("/api/admin", adminRoutes.router);
 app.use("/api/internal", adminRoutes.internalRouter);
 

@@ -8,6 +8,10 @@ const { DIGITAL_DIR } = require("../middleware/upload");
 const { privateDownloadUrl } = require("../lib/cloudinary");
 const { convertUsdToPaystackMinor, getCurrency, initializeTransaction, verifyTransaction } = require("../lib/paystack");
 const { notifyPaymentInvoice } = require("../lib/notify");
+const { priceCart } = require("../lib/pricing");
+const Coupon = require("../models/Coupon");
+const { issueCoupon } = require("../lib/coupons");
+const { sendMail, FRONTEND_URL: SITE_URL, esc, wrap, button } = require("../lib/storeMail");
 
 const router = express.Router();
 
@@ -46,40 +50,32 @@ router.post("/checkout", requireAuth, async (req, res, next) => {
       });
     }
 
-    const { items } = req.body || {};
+    const { items, couponCode } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: "items must be a non-empty array" });
     }
 
-    const orderItems = [];
-
-    for (const { productId, quantity } of items) {
-      // Storefront sticker carts use their stable SKU slug (for example
-      // "sticker-good-vibes"), while ordinary catalog products use Mongo IDs.
-      // Resolve either form server-side so prices and delivery files remain
-      // authoritative and the client cannot submit a custom price.
-      const productKey = String(productId || "");
-      const product = /^[a-f\d]{24}$/i.test(productKey)
-        ? await Product.findById(productKey).catch(() => null)
-        : await Product.findOne({ sku: productKey }).catch(() => null);
-      if (!product) {
-        return res.status(400).json({ error: `Product ${productId} not found` });
-      }
-      if (!product.digitalFile) {
-        return res.status(400).json({ error: `${product.name} has no digital file to deliver` });
-      }
-      const qty = Math.max(1, Number(quantity) || 1);
-
-      orderItems.push({
-        productId: product._id,
-        name: product.name,
-        price: product.price,
-        quantity: qty,
+    // Storefront sticker carts use their stable SKU slug, ordinary catalog
+    // products use Mongo IDs — priceCart resolves either form server-side so
+    // prices, volume discounts and coupons are always computed here.
+    let quote;
+    try {
+      quote = await priceCart(items, {
+        couponCode,
+        userId: req.user.sub,
+        userEmail: req.user.email,
+        requireDigital: true,
       });
-
+    } catch (e) {
+      if (e.status) return res.status(e.status).json({ error: e.message });
+      throw e;
+    }
+    if (String(couponCode || "").trim() && quote.couponError) {
+      return res.status(400).json({ error: quote.couponError, code: "COUPON_INVALID" });
     }
 
-    const total = orderItems.reduce((sum, i) => sum + i.price * i.quantity, 0);
+    const orderItems = quote.lines;
+    const total = quote.total;
     const paystackAmountMinor = convertUsdToPaystackMinor(total);
     const currency = getCurrency();
 
@@ -87,6 +83,10 @@ router.post("/checkout", requireAuth, async (req, res, next) => {
       userId: req.user.sub,
       items: orderItems,
       total,
+      subtotal: quote.subtotal,
+      volumeDiscount: quote.volumeDiscount,
+      couponCode: quote.couponCode,
+      couponDiscount: quote.couponDiscount,
       paystackAmountMinor,
       currency,
       status: "pending",
@@ -116,6 +116,32 @@ router.post("/checkout", requireAuth, async (req, res, next) => {
     next(err);
   }
 });
+
+// Runs once, when an order first becomes paid: redeem its coupon and, for a
+// referred customer's first purchase, reward the person who referred them.
+async function afterOrderPaid(order) {
+  if (order.couponCode && !order.couponRedeemedAt) {
+    await Coupon.updateOne({ code: order.couponCode }, { $inc: { usedCount: 1 } });
+    order.couponRedeemedAt = new Date();
+    await order.save();
+  }
+  const buyer = await User.findById(order.userId).select("name email referredBy");
+  if (!buyer?.referredBy) return;
+  const earlierPaid = await Order.countDocuments({ userId: order.userId, status: "paid", _id: { $ne: order._id } });
+  if (earlierPaid > 0) return;
+  const referrer = await User.findById(buyer.referredBy).select("name email");
+  if (!referrer?.email) return;
+  const coupon = await issueCoupon({
+    prefix: "THANKS", percent: 10, days: 60, userId: referrer._id, source: "referral",
+    description: "Referral reward — a friend made their first purchase",
+  });
+  if (!coupon) return;
+  await sendMail({
+    to: referrer.email,
+    subject: "A friend you referred just bought — here's 10% off",
+    html: wrap("Thanks for spreading the word!", `<p>Hi ${esc(referrer.name)}, someone you referred made their first purchase on FabricNow. Here's your reward code:</p><p style="font-size:22px;font-weight:700;letter-spacing:1px">${esc(coupon.code)}</p><p>10% off your next order. Valid for 60 days, one use.</p>${button(`${SITE_URL}/cart`, "Use it now")}`),
+  });
+}
 
 router.processPaystackEvent = async function processPaystackEvent(event) {
   if (event.event === "charge.success" && event.data?.reference) {
@@ -148,6 +174,7 @@ router.processPaystackEvent = async function processPaystackEvent(event) {
         order.status = "paid";
         order.paidAt = new Date();
         await order.save();
+        await afterOrderPaid(order).catch((e) => console.error("Post-payment hooks failed:", e.message));
       }
 
       if (!order.invoiceEmailSentAt) {

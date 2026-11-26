@@ -97,6 +97,13 @@ router.post("/digital-file/upload-signature", requireAuth, digitalUploadRateLimi
 // digital bundle — only enough metadata to show "what you get" on the
 // product page. The real file is only ever reachable through the gated,
 // auth+purchase-checked download route in routes/orders.js.
+// compareAtPrice only means something when it is higher than the real price.
+function parseCompareAt(raw, price) {
+  if (raw === undefined || raw === null || raw === "" || raw === "null") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > price ? n : null;
+}
+
 function serialize(product) {
   const obj = product.toJSON ? product.toJSON() : product;
   const { digitalFile, reviews = [], ...rest } = obj;
@@ -198,6 +205,7 @@ router.get("/", async (req, res, next) => {
       page = 1,
       limit = 50,
       featured,
+      onSale,
     } = req.query;
 
     const query = {};
@@ -218,6 +226,10 @@ router.get("/", async (req, res, next) => {
     if (fabric) query.fabric = new RegExp(`^${fabric}$`, "i");
     if (brand) query.brand = new RegExp(`^${brand}$`, "i");
     if (featured === "true" || featured === "1") query.featured = true;
+    if (onSale === "true" || onSale === "1") {
+      query.compareAtPrice = { $ne: null };
+      query.$expr = { $gt: ["$compareAtPrice", "$price"] };
+    }
     if (minPrice || maxPrice) {
       query.price = {};
       if (minPrice) query.price.$gte = Number(minPrice);
@@ -294,6 +306,26 @@ router.get("/meta", async (req, res, next) => {
       fabrics: [...new Set(fabrics)],
       brands: brands.filter(Boolean).sort(),
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/products/bestsellers?limit=8 — most-purchased products from paid orders.
+router.get("/bestsellers", async (req, res, next) => {
+  try {
+    const limitNum = Math.min(24, Math.max(1, Number(req.query.limit) || 8));
+    const top = await Order.aggregate([
+      { $match: { status: "paid" } },
+      { $unwind: "$items" },
+      { $group: { _id: "$items.productId", sold: { $sum: "$items.quantity" } } },
+      { $sort: { sold: -1 } },
+      { $limit: limitNum * 2 },
+    ]);
+    const products = await Product.find({ _id: { $in: top.map((t) => t._id) }, category: { $ne: DESIGN_PATTERN_CATEGORY } });
+    const byId = new Map(products.map((p) => [String(p._id), p]));
+    const ordered = top.map((t) => byId.get(String(t._id))).filter(Boolean).slice(0, limitNum);
+    res.json({ data: ordered.map(serialize) });
   } catch (err) {
     next(err);
   }
@@ -397,6 +429,7 @@ router.post("/", requireAuth, productUpload, processProductImage, async (req, re
       name: body.name,
       sku: body.sku || `FN-${nanoid(6).toUpperCase()}`,
       price: Number(body.price) || 0,
+      compareAtPrice: parseCompareAt(body.compareAtPrice, Number(body.price) || 0),
       category: body.category || "Uncategorized",
       brand: body.brand || "FabricNow",
       style: body.style || "",
@@ -469,7 +502,9 @@ router.put("/:id", requireAuth, productUpload, processProductImage, async (req, 
 
     existing.name = body.name ?? existing.name;
     existing.sku = body.sku ?? existing.sku;
+    const oldPrice = existing.price;
     existing.price = body.price !== undefined ? Number(body.price) : existing.price;
+    if (body.compareAtPrice !== undefined) existing.compareAtPrice = parseCompareAt(body.compareAtPrice, existing.price);
     existing.category = body.category ?? existing.category;
     existing.brand = body.brand ?? existing.brand;
     existing.style = body.style ?? existing.style;
@@ -487,6 +522,11 @@ router.put("/:id", requireAuth, productUpload, processProductImage, async (req, 
       body.featured !== undefined ? body.featured === "true" || body.featured === true : existing.featured;
 
     await existing.save();
+
+    // Price dropped → tell the people who asked to be alerted (non-blocking).
+    if (existing.price < oldPrice) {
+      require("../lib/priceAlerts").notifyPriceDrop(existing, oldPrice).catch((e) => console.error("Price alerts failed:", e.message));
+    }
 
     res.json({ data: serialize(existing) });
   } catch (err) {

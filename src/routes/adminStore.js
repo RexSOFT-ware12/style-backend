@@ -1,0 +1,193 @@
+// Admin-only store management: coupons, volume discounts, testimonials,
+// fabric requests, email list. Mounted at /api/admin/store (requireAuth + requireAdmin).
+const express = require("express");
+const Coupon = require("../models/Coupon");
+const StoreSettings = require("../models/StoreSettings");
+const Testimonial = require("../models/Testimonial");
+const FabricRequest = require("../models/FabricRequest");
+const Subscriber = require("../models/Subscriber");
+const Product = require("../models/Product");
+const { sendBatch, FRONTEND_URL, esc, wrap, button } = require("../lib/storeMail");
+
+const router = express.Router();
+const isId = (v) => /^[a-f\d]{24}$/i.test(String(v));
+
+// ---- Coupons ---------------------------------------------------------------
+router.get("/coupons", async (_req, res, next) => {
+  try {
+    const rows = await Coupon.find({ source: "admin" }).sort({ createdAt: -1 }).limit(200);
+    res.json({ data: rows.map((c) => c.toJSON()) });
+  } catch (e) { next(e); }
+});
+
+function couponFields(b, partial = false) {
+  const out = {};
+  if (b.code !== undefined) out.code = String(b.code).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 40);
+  if (b.description !== undefined) out.description = String(b.description).slice(0, 200);
+  if (b.type !== undefined) out.type = b.type;
+  if (b.value !== undefined) out.value = Number(b.value);
+  if (b.minSubtotal !== undefined) out.minSubtotal = Math.max(0, Number(b.minSubtotal) || 0);
+  if (b.maxUses !== undefined) out.maxUses = b.maxUses === null || b.maxUses === "" ? null : Math.max(1, Number(b.maxUses));
+  if (b.perUserLimit !== undefined) out.perUserLimit = Math.max(0, Number(b.perUserLimit) || 0);
+  if (b.startsAt !== undefined) out.startsAt = b.startsAt ? new Date(b.startsAt) : null;
+  if (b.expiresAt !== undefined) out.expiresAt = b.expiresAt ? new Date(b.expiresAt) : null;
+  if (b.active !== undefined) out.active = Boolean(b.active);
+  if (b.firstOrderOnly !== undefined) out.firstOrderOnly = Boolean(b.firstOrderOnly);
+  return out;
+}
+
+function couponError(f) {
+  if (f.type && !["percent", "fixed"].includes(f.type)) return "type must be percent or fixed";
+  if (f.value !== undefined && !(f.value > 0)) return "value must be greater than 0";
+  if (f.type === "percent" && f.value > 90) return "A percent coupon can be at most 90%";
+  return null;
+}
+
+router.post("/coupons", async (req, res, next) => {
+  try {
+    const f = couponFields(req.body);
+    if (!f.code) return res.status(400).json({ error: "code is required" });
+    if (!f.type || f.value === undefined) return res.status(400).json({ error: "type and value are required" });
+    const err = couponError(f);
+    if (err) return res.status(400).json({ error: err });
+    const c = await Coupon.create({ ...f, source: "admin" });
+    res.status(201).json({ data: c.toJSON() });
+  } catch (e) {
+    if (e.code === 11000) return res.status(409).json({ error: "That code already exists" });
+    next(e);
+  }
+});
+
+router.put("/coupons/:id", async (req, res, next) => {
+  try {
+    if (!isId(req.params.id)) return res.status(404).json({ error: "Not found" });
+    const f = couponFields(req.body);
+    delete f.code; // codes are fixed once created
+    const c0 = await Coupon.findById(req.params.id);
+    if (!c0) return res.status(404).json({ error: "Not found" });
+    const err = couponError({ ...f, type: f.type || c0.type, value: f.value ?? c0.value });
+    if (err) return res.status(400).json({ error: err });
+    c0.set(f);
+    await c0.save();
+    res.json({ data: c0.toJSON() });
+  } catch (e) { next(e); }
+});
+
+router.delete("/coupons/:id", async (req, res, next) => {
+  try {
+    if (!isId(req.params.id)) return res.status(404).json({ error: "Not found" });
+    // Deactivate instead of deleting so past orders keep their reference.
+    await Coupon.updateOne({ _id: req.params.id }, { $set: { active: false } });
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+// ---- Volume discount tiers ---------------------------------------------------
+router.get("/volume-tiers", async (_req, res, next) => {
+  try { res.json({ tiers: await require("../lib/pricing").getVolumeTiers() }); } catch (e) { next(e); }
+});
+
+router.put("/volume-tiers", async (req, res, next) => {
+  try {
+    const raw = Array.isArray(req.body?.tiers) ? req.body.tiers : null;
+    if (!raw || raw.length > 6) return res.status(400).json({ error: "tiers must be an array of up to 6 items" });
+    const tiers = raw.map((t) => ({ minItems: Math.floor(Number(t.minItems)), percent: Number(t.percent) }));
+    if (tiers.some((t) => !(t.minItems >= 2) || !(t.percent >= 1 && t.percent <= 60))) {
+      return res.status(400).json({ error: "Each tier needs minItems ≥ 2 and a percent between 1 and 60" });
+    }
+    tiers.sort((a, b) => a.minItems - b.minItems);
+    for (let i = 1; i < tiers.length; i++) {
+      if (tiers[i].minItems === tiers[i - 1].minItems || tiers[i].percent < tiers[i - 1].percent) {
+        return res.status(400).json({ error: "Larger bundles must have a higher discount" });
+      }
+    }
+    await StoreSettings.updateOne({ key: "store" }, { $set: { volumeTiers: tiers } }, { upsert: true });
+    res.json({ tiers });
+  } catch (e) { next(e); }
+});
+
+// ---- Testimonials moderation -------------------------------------------------
+router.get("/testimonials", async (req, res, next) => {
+  try {
+    const status = ["pending", "approved", "rejected"].includes(req.query.status) ? req.query.status : "pending";
+    const rows = await Testimonial.find({ status }).sort({ createdAt: -1 }).limit(100);
+    // Admins see the email so they can follow up.
+    res.json({ data: rows.map((t) => ({ ...t.toJSON(), email: t.email })) });
+  } catch (e) { next(e); }
+});
+
+router.put("/testimonials/:id", async (req, res, next) => {
+  try {
+    if (!isId(req.params.id)) return res.status(404).json({ error: "Not found" });
+    const set = {};
+    if (["pending", "approved", "rejected"].includes(req.body?.status)) set.status = req.body.status;
+    if (typeof req.body?.quote === "string" && req.body.quote.trim()) set.quote = req.body.quote.trim().slice(0, 600);
+    const t = await Testimonial.findByIdAndUpdate(req.params.id, { $set: set }, { new: true });
+    if (!t) return res.status(404).json({ error: "Not found" });
+    res.json({ data: t.toJSON() });
+  } catch (e) { next(e); }
+});
+
+router.delete("/testimonials/:id", async (req, res, next) => {
+  try {
+    if (!isId(req.params.id)) return res.status(404).json({ error: "Not found" });
+    await Testimonial.deleteOne({ _id: req.params.id });
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+// ---- Fabric requests ---------------------------------------------------------
+router.get("/fabric-requests", async (req, res, next) => {
+  try {
+    const q = ["new", "planned", "done", "declined"].includes(req.query.status) ? { status: req.query.status } : {};
+    res.json({ data: (await FabricRequest.find(q).sort({ createdAt: -1 }).limit(200)).map((r) => r.toJSON()) });
+  } catch (e) { next(e); }
+});
+
+router.put("/fabric-requests/:id", async (req, res, next) => {
+  try {
+    if (!isId(req.params.id)) return res.status(404).json({ error: "Not found" });
+    const set = {};
+    if (["new", "planned", "done", "declined"].includes(req.body?.status)) set.status = req.body.status;
+    if (typeof req.body?.adminNote === "string") set.adminNote = req.body.adminNote.slice(0, 1000);
+    const r = await FabricRequest.findByIdAndUpdate(req.params.id, { $set: set }, { new: true });
+    if (!r) return res.status(404).json({ error: "Not found" });
+    res.json({ data: r.toJSON() });
+  } catch (e) { next(e); }
+});
+
+// ---- Email list --------------------------------------------------------------
+router.get("/subscribers", async (_req, res, next) => {
+  try {
+    const [total, active, newDrops, sales] = await Promise.all([
+      Subscriber.countDocuments(),
+      Subscriber.countDocuments({ unsubscribedAt: null }),
+      Subscriber.countDocuments({ unsubscribedAt: null, topics: "new_drops" }),
+      Subscriber.countDocuments({ unsubscribedAt: null, topics: "sales" }),
+    ]);
+    res.json({ total, active, newDrops, sales });
+  } catch (e) { next(e); }
+});
+
+// Announce a product to everyone subscribed to a topic. Explicit admin action only.
+router.post("/subscribers/notify", async (req, res, next) => {
+  try {
+    const topic = req.body?.topic;
+    if (!["new_drops", "sales"].includes(topic)) return res.status(400).json({ error: "topic must be new_drops or sales" });
+    if (!isId(req.body?.productId)) return res.status(400).json({ error: "productId is required" });
+    const product = await Product.findById(req.body.productId);
+    if (!product) return res.status(404).json({ error: "Product not found" });
+
+    const recipients = await Subscriber.find({ unsubscribedAt: null, topics: topic }).select("email unsubscribeToken").limit(5000).lean();
+    const onSale = product.compareAtPrice && product.compareAtPrice > product.price;
+    const subject = String(req.body?.subject || (topic === "sales" ? `On sale: ${product.name}` : `New on FabricNow: ${product.name}`)).replace(/[\r\n]/g, " ").slice(0, 150);
+    const url = `${FRONTEND_URL}/product/${product._id}`;
+    const sent = await sendBatch(recipients, (r) => ({
+      subject,
+      html: wrap(subject, `${product.image && /^https?:/.test(product.image) ? `<p><img src="${esc(product.image)}" alt="" style="max-width:100%;border-radius:12px"></p>` : ""}<p>${esc(product.name)} — <strong>$${product.price.toFixed(2)}</strong>${onSale ? ` <s style="color:#6b7280">$${product.compareAtPrice.toFixed(2)}</s>` : ""}</p>${button(url, "View it")}`, r.unsubscribeToken),
+    }));
+    res.json({ recipients: recipients.length, sent });
+  } catch (e) { next(e); }
+});
+
+module.exports = router;

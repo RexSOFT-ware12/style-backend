@@ -30,6 +30,8 @@ const productSchema = new Schema(
     name: { type: String, required: true, trim: true },
     sku: { type: String, trim: true },
     price: { type: Number, required: true, default: 0 },
+    // Original price. When higher than `price` the storefront shows a sale badge + strike-through.
+    compareAtPrice: { type: Number, default: null },
     category: { type: String, default: "Uncategorized", trim: true },
     brand: { type: String, default: "FabricNow", trim: true },
     style: { type: String, default: "", trim: true },

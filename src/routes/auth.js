@@ -26,7 +26,7 @@ function isValidObjectId(id) {
 // POST /api/auth/signup — used by the dashboard's signup.html and the storefront's /signup
 router.post("/signup", async (req, res, next) => {
   try {
-    const { name, email, password } = req.body || {};
+    const { name, email, password, ref } = req.body || {};
     if (!name || !email || !password) {
       return res.status(400).json({ error: "name, email and password are required" });
     }
@@ -40,6 +40,7 @@ router.post("/signup", async (req, res, next) => {
     const user = await User.create({ name, email, passwordHash, companyName: `${String(name).trim()} Workspace` });
 
     handleSignUp(req, user); // welcome email + baseline device (non-blocking)
+    if (ref) require("./storeEngage").applyReferral(user, ref).catch((e) => console.error("Referral failed:", e.message));
 
     const token = signToken({ id: user.id, name: user.name, email: user.email });
     res.status(201).json({ token, user: { id: user.id, name: user.name, email: user.email, companyName: user.companyName || "" }, isNewUser: true });
