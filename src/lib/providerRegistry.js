@@ -9,6 +9,18 @@
 //                    GET /api/internal/provider-keys
 const PROVIDER_GROUPS = [
   {
+    id: "smtp",
+    label: "Support email (SMTP)",
+    description: "Sends the emails you write from Admin → Send Email, from your own mailbox (for example support@fabricnow.pro on Hostinger). The password is stored encrypted and never shown again.",
+    fields: [
+      { name: "SMTP_HOST", label: "SMTP server", secret: false, placeholder: "smtp.hostinger.com" },
+      { name: "SMTP_PORT", label: "Port (465 = SSL, 587 = STARTTLS)", secret: false, placeholder: "465" },
+      { name: "SMTP_USER", label: "Email address (login)", secret: false, placeholder: "support@fabricnow.pro" },
+      { name: "SMTP_PASS", label: "Email password", secret: true },
+      { name: "SMTP_FROM_NAME", label: "Sender name", secret: false, placeholder: "FabricNow Support" },
+    ],
+  },
+  {
     id: "openai",
     label: "OpenAI",
     description: "Used by Fibo, Pose Tool, pattern design, the workspace assistant and garment part segmentation.",

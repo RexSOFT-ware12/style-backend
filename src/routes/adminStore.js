@@ -7,7 +7,7 @@ const Testimonial = require("../models/Testimonial");
 const FabricRequest = require("../models/FabricRequest");
 const Subscriber = require("../models/Subscriber");
 const Product = require("../models/Product");
-const { sendBatch, FRONTEND_URL, esc, wrap, button } = require("../lib/storeMail");
+const { sendBatch, FRONTEND_URL, esc, wrap, button, unsubscribeUrl } = require("../lib/storeMail");
 
 const router = express.Router();
 const isId = (v) => /^[a-f\d]{24}$/i.test(String(v));
@@ -245,6 +245,120 @@ router.post("/subscribers/notify", async (req, res, next) => {
     }));
     res.json({ recipients: recipients.length, sent });
   } catch (e) { next(e); }
+});
+
+// ---- Send email from the support mailbox --------------------------------------
+const EmailCampaign = require("../models/EmailCampaign");
+const { getConfig: smtpConfig, verifySmtp, sendSmtp } = require("../lib/smtpMail");
+
+const EMAIL_RE = /^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/;
+const MAX_CUSTOM = 100;
+const MAX_AUDIENCE = 2000;
+
+function paragraphs(text) {
+  return String(text)
+    .split(/\n{2,}/)
+    .map((p) => `<p style="margin:0 0 14px;line-height:1.55">${esc(p).replace(/\n/g, "<br>")}</p>`)
+    .join("");
+}
+
+function renderEmail(subject, body, unsubToken) {
+  const html = wrap(subject, paragraphs(body), unsubToken);
+  const text = unsubToken ? `${body}\n\n--\nUnsubscribe: ${unsubscribeUrl(unsubToken)}` : body;
+  return { html, text };
+}
+
+router.get("/email/status", async (_req, res, next) => {
+  try {
+    const c = smtpConfig();
+    const history = await EmailCampaign.find().sort({ createdAt: -1 }).limit(15);
+    res.json({
+      configured: c.configured,
+      from: c.configured ? c.user : null,
+      host: c.host,
+      port: c.port,
+      history: history.map((h) => h.toJSON()),
+    });
+  } catch (e) { next(e); }
+});
+
+// Checks the saved login against the mail server and sends a real test message.
+router.post("/email/test", async (req, res, next) => {
+  try {
+    const to = String(req.body?.to || "").trim().toLowerCase();
+    if (!EMAIL_RE.test(to)) return res.status(400).json({ error: "Enter a valid email address to send the test to." });
+    await verifySmtp();
+    await sendSmtp({
+      to,
+      subject: "FabricNow test email",
+      text: "This is a test from your FabricNow admin. If you can read this, email sending works.",
+      html: wrap("Test email", "<p>This is a test from your FabricNow admin. If you can read this, email sending works.</p>"),
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    if (e.friendly) return res.status(400).json({ error: e.message });
+    next(e);
+  }
+});
+
+router.post("/email/send", async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const subject = String(b.subject || "").replace(/[\r\n]/g, " ").trim().slice(0, 200);
+    const body = String(b.body || "").trim().slice(0, 20000);
+    if (!subject) return res.status(400).json({ error: "Add a subject." });
+    if (!body) return res.status(400).json({ error: "Write a message." });
+    if (!smtpConfig().configured) return res.status(400).json({ error: "Email isn't set up yet. Add the email address and password under AI & API Keys → Support email." });
+
+    const audience = b.audience;
+    let recipients;
+    if (audience === "custom") {
+      const list = [...new Set(String(Array.isArray(b.to) ? b.to.join(",") : b.to || "").split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter(Boolean))];
+      const bad = list.filter((e) => !EMAIL_RE.test(e));
+      if (!list.length) return res.status(400).json({ error: "Add at least one recipient." });
+      if (bad.length) return res.status(400).json({ error: `Not a valid email: ${bad.slice(0, 3).join(", ")}` });
+      if (list.length > MAX_CUSTOM) return res.status(400).json({ error: `Up to ${MAX_CUSTOM} addresses at a time.` });
+      recipients = list.map((email) => ({ email }));
+    } else if (["subscribers", "new_drops", "sales"].includes(audience)) {
+      const q = { unsubscribedAt: null, ...(audience === "subscribers" ? {} : { topics: audience }) };
+      recipients = await Subscriber.find(q).select("email unsubscribeToken").limit(MAX_AUDIENCE).lean();
+      if (!recipients.length) return res.status(400).json({ error: "Nobody is subscribed to that list yet." });
+    } else {
+      return res.status(400).json({ error: "Choose who to send to." });
+    }
+
+    // Fail fast on a bad login rather than starting a send that cannot work.
+    await verifySmtp();
+
+    const campaign = await EmailCampaign.create({ subject, audience, total: recipients.length, sentBy: req.user.sub });
+    res.status(202).json({ queued: recipients.length, id: campaign.id });
+
+    // Send in the background, gently, so one request never hangs on a big list.
+    (async () => {
+      let sent = 0, failed = 0, lastError = "", authFails = 0;
+      for (const r of recipients) {
+        try {
+          const { html, text } = renderEmail(subject, body, r.unsubscribeToken);
+          await sendSmtp({
+            to: r.email,
+            subject,
+            html,
+            text,
+            ...(r.unsubscribeToken ? { headers: { "List-Unsubscribe": `<${unsubscribeUrl(r.unsubscribeToken)}>` } } : {}),
+          });
+          sent++; authFails = 0;
+        } catch (err) {
+          failed++; lastError = err.message.slice(0, 300);
+          if (err.code === "EAUTH" && ++authFails >= 3) break; // wrong password: stop instead of hammering the server
+        }
+        await new Promise((ok) => setTimeout(ok, 250));
+      }
+      await EmailCampaign.updateOne({ _id: campaign._id }, { $set: { sent, failed, lastError, status: sent === 0 && failed ? "failed" : "done" } });
+    })().catch((err) => console.error("[email] campaign crashed:", err.message));
+  } catch (e) {
+    if (e.friendly) return res.status(400).json({ error: e.message });
+    next(e);
+  }
 });
 
 module.exports = router;
