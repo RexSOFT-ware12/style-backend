@@ -13,7 +13,6 @@ const {
   uploadRawFile,
   verifyDigitalUpload,
 } = require("../lib/cloudinary");
-const { generateReviews } = require("../lib/reviews");
 const { convertPngToSvg } = require("../lib/svgConvert");
 const { buildImageBundleZip } = require("../lib/zipBundle");
 const { svgPreviewUpload } = require("../middleware/svgPreviewUpload");
@@ -106,7 +105,10 @@ function parseCompareAt(raw, price) {
 
 function serialize(product) {
   const obj = product.toJSON ? product.toJSON() : product;
-  const { digitalFile, reviews = [], ...rest } = obj;
+  const { digitalFile, reviews: allReviews = [], ...rest } = obj;
+  // Only reviews written by real accounts (userId) and approved by an admin are
+  // public. Legacy real reviews without a status count as approved.
+  const reviews = allReviews.filter((r) => r.userId && (!r.status || r.status === "approved"));
 
   const reviewCount = reviews.length;
   const rating = reviewCount
@@ -361,19 +363,22 @@ router.post("/:id/reviews", requireAuth, async (req, res, next) => {
     if (!comment || comment.length < 3) return res.status(400).json({ error: "Please write a review" });
     if (comment.length > 1000) return res.status(400).json({ error: "Review must be 1000 characters or fewer" });
 
+    // Held for approval; it appears on the product (and in the star rating)
+    // once an admin approves it.
     product.reviews.push({
       userId: req.user.sub,
       reviewerName: req.user.name || "Customer",
       rating,
       comment,
       verifiedPurchase: true,
+      status: "pending",
       createdAt: new Date(),
     });
     await product.save();
 
     const saved = product.reviews[product.reviews.length - 1];
     const review = saved.toObject ? saved.toObject() : saved;
-    res.status(201).json({ data: review });
+    res.status(201).json({ data: review, pending: true });
   } catch (err) {
     next(err);
   }
@@ -444,9 +449,6 @@ router.post("/", requireAuth, productUpload, processProductImage, async (req, re
       images,
       digitalFile,
       featured: body.featured === "true" || body.featured === true,
-      // Every new product launches with a handful of auto-generated,
-      // 4.0–4.9 star reviews so it doesn't show up with zero social proof.
-      reviews: generateReviews(),
     });
 
     res.status(201).json({ data: serialize(product) });
@@ -670,7 +672,6 @@ router.post(
         heroImages: [image],
         digitalFile,
         featured: body.featured === "true" || body.featured === true,
-        reviews: generateReviews(),
       });
 
       res.status(201).json({ data: serialize(product) });

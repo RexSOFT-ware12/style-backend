@@ -16,10 +16,11 @@ const reviewSchema = new Schema(
   {
     userId: { type: Schema.Types.ObjectId, ref: "User", default: null },
     reviewerName: { type: String, required: true, trim: true },
-    // Kept within 4.0–4.9 by the generator in src/lib/reviews.js.
     rating: { type: Number, required: true, min: 1, max: 5 },
     comment: { type: String, default: "", trim: true },
     verifiedPurchase: { type: Boolean, default: true },
+    // New reviews wait for admin approval. Older rows have no status (treated as approved).
+    status: { type: String, enum: ["pending", "approved", "rejected"], default: undefined },
     createdAt: { type: Date, default: Date.now },
   },
   { _id: true }
@@ -56,7 +57,7 @@ const productSchema = new Schema(
     images: { type: [String], default: [] },
     digitalFile: { type: digitalFileSchema, default: null },
     featured: { type: Boolean, default: false },
-    // Auto-generated (4.0–4.9) at creation time — see src/lib/reviews.js.
+    // Customer reviews, written only by verified buyers (see POST /:id/reviews).
     reviews: { type: [reviewSchema], default: [] },
   },
   { timestamps: true }

@@ -83,6 +83,57 @@ router.delete("/coupons/:id", async (req, res, next) => {
 });
 
 // ---- Volume discount tiers ---------------------------------------------------
+// ---- Product reviews (verified buyers) -----------------------------------------
+router.get("/reviews", async (req, res, next) => {
+  try {
+    const want = ["pending", "approved", "rejected"].includes(req.query.status) ? req.query.status : "pending";
+    const products = await Product.find({ "reviews.userId": { $ne: null } }).select("name reviews").lean();
+    const rows = [];
+    for (const p of products) {
+      for (const r of p.reviews || []) {
+        if (!r.userId) continue; // legacy placeholder rows are never listed or shown
+        const status = r.status || "approved";
+        if (status !== want) continue;
+        rows.push({
+          id: String(r._id),
+          productId: String(p._id),
+          productName: p.name,
+          reviewerName: r.reviewerName,
+          rating: r.rating,
+          comment: r.comment,
+          status,
+          createdAt: r.createdAt,
+        });
+      }
+    }
+    rows.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    res.json({ data: rows.slice(0, 200) });
+  } catch (e) { next(e); }
+});
+
+router.put("/reviews/:productId/:reviewId", async (req, res, next) => {
+  try {
+    const status = req.body?.status;
+    if (!["pending", "approved", "rejected"].includes(status)) return res.status(400).json({ error: "Invalid status" });
+    const comment = req.body?.comment === undefined ? null : String(req.body.comment).trim().slice(0, 1000);
+    const product = await Product.findById(req.params.productId);
+    const review = product?.reviews.id(req.params.reviewId);
+    if (!review || !review.userId) return res.status(404).json({ error: "Review not found" });
+    review.status = status;
+    if (comment) review.comment = comment;
+    await product.save();
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+router.delete("/reviews/:productId/:reviewId", async (req, res, next) => {
+  try {
+    const r = await Product.updateOne({ _id: req.params.productId }, { $pull: { reviews: { _id: req.params.reviewId, userId: { $ne: null } } } });
+    if (!r.modifiedCount) return res.status(404).json({ error: "Review not found" });
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
 router.get("/api-sale", async (_req, res, next) => {
   try { res.json({ settings: await require("../lib/apiSale").getApiSaleSettings() }); } catch (e) { next(e); }
 });
