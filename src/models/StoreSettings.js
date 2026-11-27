@@ -33,6 +33,24 @@ const settingsSchema = new Schema(
       signature: { type: String, default: "", maxlength: 1000 },
       signatureImageUrl: { type: String, default: "", maxlength: 500 },
     },
+    // Pinterest: profile + boards for the Inspiration page, Pinterest Tag,
+    // domain verification and the welcome offer for visitors from a pin.
+    pinterest: {
+      profileUrl: { type: String, default: "", maxlength: 300 },
+      boards: {
+        type: [
+          new Schema(
+            { title: { type: String, maxlength: 60 }, url: { type: String, maxlength: 300 }, style: { type: String, default: "", maxlength: 40 } },
+            { _id: false }
+          ),
+        ],
+        default: [],
+      },
+      tagId: { type: String, default: "", maxlength: 20 },
+      domainVerify: { type: String, default: "", maxlength: 64 },
+      welcomeCode: { type: String, default: "", uppercase: true, maxlength: 40 },
+      welcomeMessage: { type: String, default: "", maxlength: 160 },
+    },
     // Seasonal storefront theme. "auto" follows the calendar; the others are
     // switched on by hand from the admin dashboard.
     season: {

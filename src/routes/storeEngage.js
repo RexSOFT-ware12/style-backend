@@ -63,6 +63,32 @@ router.get("/season", async (_req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// Pinterest profile, boards and welcome offer for the storefront. The welcome
+// code is only sent while its coupon is live, so the banner never offers a dead code.
+router.get("/pinterest", async (_req, res, next) => {
+  try {
+    const { getPinterestSettings } = require("../lib/pinterest");
+    const p = await getPinterestSettings();
+    let welcomeCode = "";
+    if (p.welcomeCode) {
+      const Coupon = require("../models/Coupon");
+      const now = new Date();
+      const c = await Coupon.findOne({ code: p.welcomeCode, active: true }).lean();
+      const live = c && (!c.startsAt || c.startsAt <= now) && (!c.expiresAt || c.expiresAt > now) && (c.maxUses == null || c.usedCount < c.maxUses);
+      if (live) welcomeCode = c.code;
+    }
+    res.set("Cache-Control", "public, max-age=60");
+    res.json({
+      profileUrl: p.profileUrl,
+      boards: p.boards,
+      tagId: p.tagId,
+      domainVerify: p.domainVerify,
+      welcomeCode,
+      welcomeMessage: p.welcomeMessage,
+    });
+  } catch (e) { next(e); }
+});
+
 router.get("/testimonials", async (req, res, next) => {
   try {
     const perPage = Math.min(Math.max(Number(req.query.limit) || 12, 1), 50);

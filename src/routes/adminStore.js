@@ -191,6 +191,27 @@ router.put("/season", async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// ---- Pinterest ---------------------------------------------------------------
+router.get("/pinterest", async (_req, res, next) => {
+  try {
+    const { getPinterestSettings, MAX_BOARDS } = require("../lib/pinterest");
+    res.json({ settings: await getPinterestSettings(), maxBoards: MAX_BOARDS });
+  } catch (e) { next(e); }
+});
+
+router.put("/pinterest", async (req, res, next) => {
+  try {
+    const { getPinterestSettings, cleanPinterest, MAX_BOARDS } = require("../lib/pinterest");
+    const { value, error } = cleanPinterest(req.body || {});
+    if (error) return res.status(400).json({ error });
+    if (value.welcomeCode && !(await Coupon.exists({ code: value.welcomeCode }))) {
+      return res.status(400).json({ error: `There is no coupon called ${value.welcomeCode}. Create it under Coupons first.` });
+    }
+    await StoreSettings.updateOne({ key: "store" }, { $set: { pinterest: value } }, { upsert: true });
+    res.json({ settings: await getPinterestSettings(), maxBoards: MAX_BOARDS });
+  } catch (e) { next(e); }
+});
+
 router.get("/volume-tiers", async (_req, res, next) => {
   try { res.json({ tiers: await require("../lib/pricing").getVolumeTiers() }); } catch (e) { next(e); }
 });
