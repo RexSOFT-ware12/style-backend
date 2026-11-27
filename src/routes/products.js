@@ -18,6 +18,7 @@ const { buildImageBundleZip } = require("../lib/zipBundle");
 const { svgPreviewUpload } = require("../middleware/svgPreviewUpload");
 const { createRateLimiter } = require("../middleware/rateLimit");
 const { normalizeProductImageUrl } = require("../lib/productImageUrls");
+const { parseCloFields, ASSET_TYPES } = require("../lib/cloAssets");
 const { nanoid } = require("nanoid");
 const fs = require("fs");
 const os = require("os");
@@ -126,6 +127,12 @@ function serialize(product) {
     heroImages: (rest.heroImages || []).map(normalizeProductImageUrl),
     fabricImage: normalizeProductImageUrl(rest.fabricImage),
     images: (rest.images || []).map(normalizeProductImageUrl),
+    assetType: rest.assetType || "garment",
+    addOnKind: rest.addOnKind || "",
+    addOnIds: (rest.addOnIds || []).map(String),
+    closetUrl: rest.closetUrl || "",
+    gradedSizes: rest.gradedSizes || [],
+    colorways: rest.colorways || [],
     reviews: sortedReviews,
     rating,
     reviewCount,
@@ -182,6 +189,49 @@ async function parseDigitalFileField(body, multerFile, existingProductId) {
   return null;
 }
 
+// Applies the CLO3D fields from a create/update body to a product document,
+// checking that every add-on exists, is an add-on, and isn't the product itself.
+async function applyCloFields(doc, body) {
+  const f = parseCloFields(body);
+  if (f.assetType !== undefined) doc.assetType = f.assetType;
+  if (f.addOnKind !== undefined) doc.addOnKind = f.addOnKind;
+  if (doc.assetType !== "addon") doc.addOnKind = "";
+  if (f.closetUrl !== undefined) doc.closetUrl = f.closetUrl;
+  if (f.gradedSizes !== undefined) doc.gradedSizes = f.gradedSizes;
+  if (f.colorways !== undefined) doc.colorways = f.colorways;
+  if (f.addOnIds !== undefined) {
+    const ids = f.addOnIds.filter((id) => !doc._id || String(doc._id) !== id);
+    if (ids.length) {
+      const found = await Product.find({ _id: { $in: ids }, assetType: "addon" }).select("_id").lean();
+      if (found.length !== ids.length) {
+        const e = new Error("Every add-on must be an existing product with type \"Add-on\" (tech pack or DXF).");
+        e.status = 400;
+        throw e;
+      }
+    }
+    doc.addOnIds = doc.assetType === "addon" ? [] : ids;
+  }
+}
+
+/** Public details of the add-ons offered on a product page. */
+async function loadAddOns(product) {
+  const ids = product.addOnIds || [];
+  if (!ids.length) return [];
+  const rows = await Product.find({ _id: { $in: ids }, assetType: "addon" }).select("name price compareAtPrice image addOnKind digitalFile description").lean();
+  const order = new Map(ids.map((id, i) => [String(id), i]));
+  return rows
+    .sort((a, b) => order.get(String(a._id)) - order.get(String(b._id)))
+    .map((r) => ({
+      id: String(r._id),
+      name: r.name,
+      price: r.price,
+      image: normalizeProductImageUrl(r.image),
+      addOnKind: r.addOnKind || "",
+      description: (r.description || "").slice(0, 200),
+      hasDigitalFile: Boolean(r.digitalFile),
+    }));
+}
+
 function isValidObjectId(id) {
   return /^[a-f\d]{24}$/i.test(String(id));
 }
@@ -208,9 +258,18 @@ router.get("/", async (req, res, next) => {
       limit = 50,
       featured,
       onSale,
+      type,
     } = req.query;
 
     const query = {};
+    // Product type. Add-ons (tech packs, DXF) only show when asked for, since
+    // they're sold on their garment's page. Older products without a type are garments.
+    const t = String(type || "").toLowerCase();
+    if (t && ASSET_TYPES.includes(t)) {
+      query.assetType = t === "garment" ? { $in: ["garment", null] } : t;
+    } else {
+      query.assetType = { $ne: "addon" };
+    }
 
     if (search) {
       const re = new RegExp(String(search).trim(), "i");
@@ -392,7 +451,7 @@ router.get("/:id", async (req, res, next) => {
     }
     const product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ error: "Product not found" });
-    res.json({ data: serialize(product) });
+    res.json({ data: { ...serialize(product), addOns: await loadAddOns(product) } });
   } catch (err) {
     next(err);
   }
@@ -430,7 +489,7 @@ router.post("/", requireAuth, productUpload, processProductImage, async (req, re
 
     const digitalFile = await parseDigitalFileField(body, digitalFileUpload);
 
-    const product = await Product.create({
+    const product = new Product({
       name: body.name,
       sku: body.sku || `FN-${nanoid(6).toUpperCase()}`,
       price: Number(body.price) || 0,
@@ -450,6 +509,8 @@ router.post("/", requireAuth, productUpload, processProductImage, async (req, re
       digitalFile,
       featured: body.featured === "true" || body.featured === true,
     });
+    await applyCloFields(product, body);
+    await product.save();
 
     res.status(201).json({ data: serialize(product) });
   } catch (err) {
@@ -522,6 +583,7 @@ router.put("/:id", requireAuth, productUpload, processProductImage, async (req, 
     existing.digitalFile = digitalFile;
     existing.featured =
       body.featured !== undefined ? body.featured === "true" || body.featured === true : existing.featured;
+    await applyCloFields(existing, body);
 
     await existing.save();
 

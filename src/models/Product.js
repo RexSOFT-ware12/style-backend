@@ -56,6 +56,27 @@ const productSchema = new Schema(
     // different ways, shown as sub-images the shopper can click through.
     images: { type: [String], default: [] },
     digitalFile: { type: digitalFileSchema, default: null },
+    // What kind of CLO3D file this is. "addon" = a tech pack or DXF pattern
+    // sold alongside a garment (kept out of the shop grid, offered on the
+    // garment's page via addOnIds).
+    assetType: {
+      type: String,
+      enum: ["garment", "fabric", "trim", "pose", "render", "block", "addon"],
+      default: "garment",
+      index: true,
+    },
+    addOnKind: { type: String, enum: ["", "techpack", "dxf"], default: "" },
+    // Add-on products (tech pack, DXF) offered on this product's page.
+    addOnIds: { type: [{ type: Schema.Types.ObjectId, ref: "Product" }], default: [] },
+    // CLO-SET share/viewer link for an in-browser 3D preview.
+    closetUrl: { type: String, default: "", trim: true },
+    // Sizes the pattern is graded to, e.g. ["XS","S","M","L","XL"].
+    gradedSizes: { type: [String], default: [] },
+    // Ready-made colourways saved in the project.
+    colorways: {
+      type: [new Schema({ name: { type: String, maxlength: 40 }, hex: { type: String, default: "" } }, { _id: false })],
+      default: [],
+    },
     featured: { type: Boolean, default: false },
     // Customer reviews, written only by verified buyers (see POST /:id/reviews).
     reviews: { type: [reviewSchema], default: [] },
