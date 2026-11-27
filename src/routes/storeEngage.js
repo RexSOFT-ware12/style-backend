@@ -63,10 +63,31 @@ router.get("/season", async (_req, res, next) => {
   } catch (e) { next(e); }
 });
 
-router.get("/testimonials", async (_req, res, next) => {
+router.get("/testimonials", async (req, res, next) => {
   try {
-    const rows = await Testimonial.find({ status: "approved" }).sort({ createdAt: -1 }).limit(12);
-    res.json({ data: rows.map((t) => t.toJSON()) });
+    const perPage = Math.min(Math.max(Number(req.query.limit) || 12, 1), 50);
+    const page = Math.max(Number(req.query.page) || 1, 1);
+    const q = { status: "approved" };
+    const [rows, total] = await Promise.all([
+      Testimonial.find(q).sort({ createdAt: -1 }).skip((page - 1) * perPage).limit(perPage),
+      Testimonial.countDocuments(q),
+    ]);
+    res.json({ data: rows.map((t) => ({ ...t.toJSON(), createdAt: t.createdAt })), total, hasMore: page * perPage < total });
+  } catch (err) { next(err); }
+});
+
+// Overall rating of the store: only approved reviews count.
+router.get("/testimonials/summary", async (_req, res, next) => {
+  try {
+    const grouped = await Testimonial.aggregate([
+      { $match: { status: "approved" } },
+      { $group: { _id: "$rating", n: { $sum: 1 } } },
+    ]);
+    const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    let count = 0, sum = 0;
+    for (const g of grouped) { distribution[g._id] = g.n; count += g.n; sum += g._id * g.n; }
+    res.set("Cache-Control", "public, max-age=60");
+    res.json({ count, average: count ? Math.round((sum / count) * 10) / 10 : null, distribution });
   } catch (err) { next(err); }
 });
 
